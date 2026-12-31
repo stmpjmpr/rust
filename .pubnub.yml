@@ -219,6 +219,11 @@ features:
     - PRESENCE-GET-STATE
     - PRESENCE-HEARTBEAT
     - PRESENCE-DELTAS
+  channel-groups:
+    - CHANNEL-GROUPS-ADD-CHANNELS
+    - CHANNEL-GROUPS-REMOVE-CHANNELS
+    - CHANNEL-GROUPS-REMOVE-GROUPS
+    - CHANNEL-GROUPS-LIST-CHANNELS-IN-GROUP
 supported-platforms:
   - version: PubNub Rust SDK
     platforms:

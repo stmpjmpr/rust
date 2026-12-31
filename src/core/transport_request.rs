@@ -93,7 +93,8 @@ pub struct TransportRequest {
     feature = "publish",
     feature = "access",
     feature = "subscribe",
-    feature = "presence"
+    feature = "presence",
+    feature = "channel_groups"
 ))]
 impl TransportRequest {
     /// Send async request and process [`PubNub API`] response.

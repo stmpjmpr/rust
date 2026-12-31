@@ -209,6 +209,10 @@ pub use dx::subscribe;
 #[doc(inline)]
 pub use dx::presence;
 
+#[cfg(feature = "channel_groups")]
+#[doc(inline)]
+pub use dx::channel_groups;
+
 #[doc(inline)]
 pub use dx::{Keyset, PubNubClientBuilder, PubNubGenericClient};
 

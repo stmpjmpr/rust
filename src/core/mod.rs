@@ -17,7 +17,8 @@ pub mod error;
     feature = "publish",
     feature = "access",
     feature = "subscribe",
-    feature = "presence"
+    feature = "presence",
+    feature = "channel_groups"
 ))]
 pub(crate) mod service_response;
 

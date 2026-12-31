@@ -2,14 +2,16 @@
     feature = "publish",
     feature = "access",
     feature = "subscribe",
-    feature = "presence"
+    feature = "presence",
+    feature = "channel_groups"
 ))]
 pub mod encoding;
 #[cfg(any(
     feature = "publish",
     feature = "access",
     feature = "subscribe",
-    feature = "presence"
+    feature = "presence",
+    feature = "channel_groups"
 ))]
 pub mod headers;
 

@@ -18,6 +18,9 @@ pub mod subscribe;
 #[cfg(feature = "presence")]
 pub mod presence;
 
+#[cfg(feature = "channel_groups")]
+pub mod channel_groups;
+
 #[cfg(all(feature = "parse_token", feature = "serde"))]
 pub use parse_token::parse_token;
 #[cfg(feature = "parse_token")]

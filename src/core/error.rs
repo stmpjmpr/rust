@@ -165,7 +165,8 @@ impl PubNubError {
         feature = "publish",
         feature = "access",
         feature = "subscribe",
-        feature = "presence"
+        feature = "presence",
+        feature = "channel_groups"
     ))]
     pub(crate) fn general_api_error<S>(
         message: S,
@@ -207,7 +208,8 @@ impl PubNubError {
         feature = "publish",
         feature = "access",
         feature = "subscribe",
-        feature = "presence"
+        feature = "presence",
+        feature = "channel_groups"
     ))]
     pub(crate) fn attach_response(self, service_response: TransportResponse) -> Self {
         match &self {
