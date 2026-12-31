@@ -321,9 +321,10 @@ where
     /// Resume real-time updates receiving.
     ///
     /// Restore real-time updates receive from previously subscribed channels
-    /// and groups by restoring connection to the [`PubNub`] network. If the
-    /// initial subscribe request is still in progress, it is cancelled and sent
-    /// again. The default transport uses a new connection for it.
+    /// and groups by restoring connection to the [`PubNub`] network. If a
+    /// subscribe request is in progress, it is cancelled and sent again, and
+    /// continues from the current timetoken or from the provided `cursor`. The
+    /// default transport uses a new connection for it.
     ///
     /// ```no_run
     /// use futures::StreamExt;
@@ -362,13 +363,13 @@ where
     pub fn reconnect(&self, cursor: Option<SubscriptionCursor>) {
         #[cfg(feature = "presence")]
         let mut input: Option<SubscriptionInput> = None;
-        let is_handshaking = self
+        let is_request_in_progress = self
             .subscription_manager(false)
             .read()
             .as_ref()
-            .is_some_and(|manager| manager.is_handshaking());
+            .is_some_and(|manager| manager.is_request_in_progress());
 
-        if is_handshaking {
+        if is_request_in_progress {
             // The previous connection may not work anymore, so the restarted
             // request shouldn't use it.
             self.reset_connections();
@@ -1031,6 +1032,13 @@ mod should {
         panic!("condition is not met in time");
     }
 
+    /// Check that `Connected` was reported `count` times, and no other status.
+    fn assert_connected_statuses(statuses: &mut DataStream<ConnectionStatus>, count: usize) {
+        let statuses: Vec<_> =
+            std::iter::from_fn(|| statuses.next().now_or_never().flatten()).collect();
+        assert_eq!(statuses, vec![ConnectionStatus::Connected; count]);
+    }
+
     /// Subscribe request which is open until its future is dropped.
     struct OpenRequest(Arc<RwLock<usize>>);
 
@@ -1054,6 +1062,9 @@ mod should {
 
         /// Notifies open subscribe requests that they should be rejected.
         rejection: Arc<tokio::sync::Notify>,
+
+        /// Notifies open subscribe requests that they should be answered.
+        late_answer: Arc<tokio::sync::Notify>,
     }
 
     #[async_trait::async_trait]
@@ -1076,14 +1087,19 @@ mod should {
 
             *self.open.write() += 1;
             let _request = OpenRequest(self.open.clone());
-            self.rejection.notified().await;
-            Ok(transport_response(403))
+            tokio::select! {
+                _ = self.rejection.notified() => Ok(transport_response(403)),
+                _ = self.late_answer.notified() => Ok(transport_response(200)),
+            }
         }
     }
 
+    #[test_case(0, "0"; "during handshake")]
+    #[test_case(1, "17613449864766754"; "while receiving")]
     #[tokio::test(flavor = "multi_thread")]
-    async fn restart_handshake_on_each_reconnect() {
+    async fn restart_subscribe_request_on_each_reconnect(answered: usize, timetoken: &str) {
         let transport = LongPollTransport::default();
+        *transport.answers.write() = answered;
         let (timetokens, open) = (transport.timetokens.clone(), transport.open.clone());
         let client = client(Some(transport));
         let mut statuses = client.status_stream();
@@ -1094,15 +1110,19 @@ mod should {
             if reconnects > 0 {
                 client.reconnect(None);
             }
-            wait_until(|| timetokens.read().len() == reconnects + 1 && *open.read() == 1).await;
+            let requests = answered + 1 + reconnects;
+            wait_until(|| timetokens.read().len() == requests && *open.read() == 1).await;
         }
 
-        assert!(timetokens.read().iter().all(|timetoken| timetoken == "0"));
-        assert!(statuses.next().now_or_never().is_none());
+        assert!(timetokens.read()[answered..]
+            .iter()
+            .all(|tt| tt == timetoken));
+        assert_connected_statuses(&mut statuses, answered);
     }
 
-    #[test]
-    fn not_block_single_threaded_runtime_on_many_reconnects() {
+    #[test_case(0; "during handshake")]
+    #[test_case(1; "while receiving")]
+    fn not_block_single_threaded_runtime_on_many_reconnects(answered: usize) {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
 
         // Separate thread lets the test fail instead of hanging.
@@ -1113,7 +1133,8 @@ mod should {
                 .unwrap()
                 .block_on(async {
                     let transport = LongPollTransport::default();
-                    let open = transport.open.clone();
+                    *transport.answers.write() = answered;
+                    let (timetokens, open) = (transport.timetokens.clone(), transport.open.clone());
                     let client = client(Some(transport));
                     let subscription = client.channel("my-channel").subscription(None);
                     subscription.subscribe();
@@ -1122,17 +1143,21 @@ mod should {
                     (0..200).for_each(|_| client.reconnect(None));
                     // Lets the runtime handle all of them.
                     tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-                    done_tx.send(*open.read()).unwrap();
+                    let is_restarted = timetokens.read().len() > answered + 1;
+                    done_tx.send((*open.read(), is_restarted)).unwrap();
                 });
         });
 
-        let open = done_rx.recv_timeout(std::time::Duration::from_secs(5));
-        assert_eq!(open, Ok(1));
+        let result = done_rx.recv_timeout(std::time::Duration::from_secs(5));
+        assert_eq!(result, Ok((1, true)));
     }
 
+    #[test_case(0; "during handshake")]
+    #[test_case(1; "while receiving")]
     #[tokio::test]
-    async fn ignore_failure_of_handshake_which_is_replaced_on_reconnect() {
+    async fn ignore_failure_of_request_which_is_replaced_on_reconnect(answered: usize) {
         let transport = LongPollTransport::default();
+        *transport.answers.write() = answered;
         let (timetokens, open) = (transport.timetokens.clone(), transport.open.clone());
         let rejection = transport.rejection.clone();
         let client = client(Some(transport));
@@ -1146,14 +1171,42 @@ mod should {
         rejection.notify_waiters();
         client.reconnect(None);
 
-        wait_until(|| timetokens.read().len() == 2 && *open.read() == 1).await;
-        assert!(statuses.next().now_or_never().is_none());
+        wait_until(|| timetokens.read().len() == answered + 2 && *open.read() == 1).await;
+        assert_connected_statuses(&mut statuses, answered);
     }
 
-    #[test_case(false; "during handshake")]
-    #[test_case(true; "after disconnect")]
+    #[tokio::test]
+    async fn ignore_response_to_request_which_is_replaced_on_reconnect() {
+        let transport = LongPollTransport::default();
+        *transport.answers.write() = 1;
+        let (timetokens, open) = (transport.timetokens.clone(), transport.open.clone());
+        let late_answer = transport.late_answer.clone();
+        let client = client(Some(transport));
+        let subscription = client.channel("my-channel").subscription(None);
+        subscription.subscribe();
+        wait_until(|| *open.read() == 1).await;
+
+        // Runtime has one thread, so it handles the response after `reconnect`
+        // changed the state, but before the answered request is cancelled.
+        late_answer.notify_waiters();
+        client.reconnect(Some("16000000000000000".into()));
+
+        wait_until(|| timetokens.read().len() == 3 && *open.read() == 1).await;
+        assert_eq!(
+            *timetokens.read(),
+            ["0", "17613449864766754", "16000000000000000"]
+        );
+    }
+
+    #[test_case(0, false, ["0", "0", "16000000000000000"]; "during handshake")]
+    #[test_case(0, true, ["0", "0", "16000000000000000"]; "after disconnect")]
+    #[test_case(1, false, ["0", "16000000000000000", "16000000000000000"]; "while receiving")]
     #[tokio::test(flavor = "multi_thread")]
-    async fn keep_subscription_timetoken_on_reconnect(is_disconnected: bool) {
+    async fn keep_subscription_timetoken_on_reconnect(
+        answered: usize,
+        is_disconnected: bool,
+        expected: [&str; 3],
+    ) {
         let transport = LongPollTransport::default();
         let (timetokens, open) = (transport.timetokens.clone(), transport.open.clone());
         let answers = transport.answers.clone();
@@ -1170,30 +1223,34 @@ mod should {
         tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
         timetokens.write().clear();
 
+        *answers.write() = answered;
         let subscription = channel.subscription(None);
         subscription.subscribe_with_timetoken("16000000000000000");
-        wait_until(|| timetokens.read().len() == 1).await;
+        wait_until(|| timetokens.read().len() == answered + 1).await;
         if is_disconnected {
             client.disconnect();
         }
 
-        *answers.write() = 1;
+        // Handshake should be answered if it isn't yet.
+        *answers.write() = 1 - answered;
         channel.client().upgrade().unwrap().reconnect(None);
         wait_until(|| timetokens.read().len() == 3).await;
 
-        assert_eq!(*timetokens.read(), ["0", "0", "16000000000000000"]);
+        assert_eq!(*timetokens.read(), expected);
     }
 
     #[cfg(feature = "reqwest")]
+    #[test_case(0; "during handshake")]
+    #[test_case(1; "while receiving")]
     #[tokio::test(flavor = "multi_thread")]
-    async fn use_new_connection_on_reconnect_during_handshake() {
+    async fn use_new_connection_on_reconnect(answered: usize) {
         use std::{
             io::{BufRead, BufReader, Write},
             net::TcpListener,
         };
 
-        // Server which never answers subscribe requests, and remembers on which connection it
-        // received each request.
+        // Server which keeps subscribe requests open after the answered ones, and remembers on
+        // which connection it received each request.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let requests: Arc<RwLock<Vec<(usize, String)>>> = Default::default();
@@ -1209,10 +1266,15 @@ mod should {
                         };
                         let path = target.split(['?', ' ']).next().unwrap().to_string();
                         let is_subscribe = path.starts_with("/v2/subscribe");
+                        let is_open = is_subscribe && received.read().len() >= answered;
                         received.write().push((connection, path));
-                        if !is_subscribe {
-                            let _ =
-                                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n[]");
+                        if !is_open {
+                            let body = transport_response(200).body.unwrap();
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(&[head.into_bytes(), body].concat());
                         }
                     }
                 });
@@ -1234,7 +1296,7 @@ mod should {
             .unwrap();
         let subscription = client.channel("my-channel").subscription(None);
         subscription.subscribe();
-        wait_until(|| requests.read().len() == 1).await;
+        wait_until(|| requests.read().len() == answered + 1).await;
 
         // Leaves an idle connection which can be used by the next request.
         let time_request = TransportRequest {
@@ -1244,16 +1306,11 @@ mod should {
         client.transport.send(time_request).await.unwrap();
 
         client.reconnect(None);
-        wait_until(|| requests.read().len() == 3).await;
+        wait_until(|| requests.read().len() == answered + 3).await;
 
-        let subscribe_path = "/v2/subscribe/demo/my-channel/0";
-        assert_eq!(
-            *requests.read(),
-            [
-                (0, subscribe_path.to_string()),
-                (1, "/time/0".to_string()),
-                (2, subscribe_path.to_string())
-            ]
-        );
+        let requests = requests.read();
+        let ((connection, path), previous) = requests.split_last().unwrap();
+        assert_eq!(path, "/v2/subscribe/demo/my-channel/0");
+        assert!(previous.iter().all(|(previous, _)| previous != connection));
     }
 }

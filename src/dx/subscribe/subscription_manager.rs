@@ -243,11 +243,11 @@ where
         self.event_engine.process(&SubscribeEvent::Disconnect);
     }
 
-    /// Whether the initial subscribe request is in progress or not.
-    pub fn is_handshaking(&self) -> bool {
+    /// Whether a subscribe request is in progress or not.
+    pub fn is_request_in_progress(&self) -> bool {
         matches!(
             self.event_engine.current_state(),
-            SubscribeState::Handshaking { .. }
+            SubscribeState::Handshaking { .. } | SubscribeState::Receiving { .. }
         )
     }
 

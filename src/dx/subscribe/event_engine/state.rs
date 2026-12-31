@@ -389,7 +389,7 @@ impl SubscribeState {
     /// Event is sent each time when client asked to restore activity for
     /// channels / groups after which previously temporally stopped or restore
     /// after reconnection failures.
-    /// Handshake which is in progress is started again.
+    /// Request which is in progress is started again.
     fn reconnect_transition(
         &self,
         restore_cursor: &Option<SubscriptionCursor>,
@@ -417,6 +417,21 @@ impl SubscribeState {
                         } else {
                             Some(cursor.clone())
                         },
+                    }),
+                    None,
+                ))
+            }
+            Self::Receiving { input, cursor } => {
+                let mut next_cursor = restore_cursor.clone().unwrap_or_else(|| cursor.clone());
+                // Cursor which is created from a timetoken has no region.
+                if next_cursor.region == 0 {
+                    next_cursor.region = cursor.region;
+                }
+
+                Some(self.transition_to(
+                    Some(Self::Receiving {
+                        input: input.clone(),
+                        cursor: next_cursor,
                     }),
                     None,
                 ))
@@ -1438,6 +1453,46 @@ mod should {
         SubscribeEvent::UnsubscribeAll,
         SubscribeState::Unsubscribed;
         "to unsubscribed on unsubscribe all"
+    )]
+    #[test_case(
+        SubscribeState::Receiving {
+            input: SubscriptionInput::new(
+                &Some(vec!["ch1".to_string()]),
+                &Some(vec!["gr1".to_string()])
+            ),
+            cursor: SubscriptionCursor { timetoken: "10".into(), region: 1 },
+        },
+        SubscribeEvent::Reconnect {
+            cursor: Some(SubscriptionCursor { timetoken: "5".into(), region: 2 })
+        },
+        SubscribeState::Receiving {
+            input: SubscriptionInput::new(
+                &Some(vec!["ch1".to_string()]),
+                &Some(vec!["gr1".to_string()])
+            ),
+            cursor: SubscriptionCursor { timetoken: "5".into(), region: 2 },
+        };
+        "to receiving with custom cursor on reconnect"
+    )]
+    #[test_case(
+        SubscribeState::Receiving {
+            input: SubscriptionInput::new(
+                &Some(vec!["ch1".to_string()]),
+                &Some(vec!["gr1".to_string()])
+            ),
+            cursor: SubscriptionCursor { timetoken: "10".into(), region: 1 },
+        },
+        SubscribeEvent::Reconnect {
+            cursor: Some(SubscriptionCursor { timetoken: "5".into(), region: 0 })
+        },
+        SubscribeState::Receiving {
+            input: SubscriptionInput::new(
+                &Some(vec!["ch1".to_string()]),
+                &Some(vec!["gr1".to_string()])
+            ),
+            cursor: SubscriptionCursor { timetoken: "5".into(), region: 1 },
+        };
+        "to receiving with custom timetoken and current region on reconnect"
     )]
     #[test_case(
         SubscribeState::Receiving {
